@@ -4,7 +4,7 @@ mod models;
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use extractor::{extract_all, write_output, OutputFormat};
+use extractor::{extract_all, write_output};
 use fs::{resolve_paths, StorageOptions};
 
 #[derive(Parser, Debug)]
@@ -17,6 +17,9 @@ use fs::{resolve_paths, StorageOptions};
 struct Cli {
     /// Log file paths or glob patterns (local paths or object store URLs).
     ///
+    /// Accepts multiple files from different executors of the same or different
+    /// Spark applications. Plans are grouped by AppID and stage.
+    ///
     /// Examples:
     ///   /path/to/executor.log
     ///   /logs/**/*.log
@@ -26,15 +29,11 @@ struct Cli {
     paths: Vec<String>,
 
     /// Output directory for extracted plans.
+    ///
+    /// Plans are written as:
+    ///   <output_dir>/<app_id>/stage_<stage_id>/plan_<N>.json
     #[arg(short = 'o', long, default_value = "./substrait_plans", value_name = "DIR")]
     output_dir: std::path::PathBuf,
-
-    /// Output format.
-    ///
-    ///   split    — one stage_<id>.json file per stage (default)
-    ///   combined — single substrait_plans.json with all stages
-    #[arg(short = 'f', long, default_value = "split", value_name = "FORMAT")]
-    format: OutputFormat,
 
     /// Storage options as a JSON object (for object store authentication).
     ///
@@ -66,38 +65,37 @@ async fn main() -> Result<()> {
     let collection = extract_all(&files, !cli.no_progress).await?;
 
     // Print summary.
+    let total_plans: usize = collection
+        .values()
+        .flat_map(|stages| stages.values().map(|r| r.len()))
+        .sum();
+
     eprintln!();
     eprintln!("Summary:");
-    eprintln!("  Files scanned : {}", files.len());
-    eprintln!("  Stages found  : {}", collection.len());
+    eprintln!("  Files scanned  : {}", files.len());
+    eprintln!("  Apps found     : {}", collection.len());
+    eprintln!("  Unique plans   : {total_plans}");
 
-    let mut stage_ids: Vec<&String> = collection.keys().collect();
-    stage_ids.sort_by(|a, b| match (a.parse::<u64>(), b.parse::<u64>()) {
-        (Ok(na), Ok(nb)) => na.cmp(&nb),
-        _ => a.cmp(b),
-    });
-    for stage_id in &stage_ids {
-        let count = collection[*stage_id].len();
-        eprintln!("  Stage {:>6} : {} unique plan(s)", stage_id, count);
-    }
-
-    write_output(&collection, &cli.output_dir, &cli.format)?;
-
-    let out = cli.output_dir.display();
-    match cli.format {
-        OutputFormat::Split => {
-            eprintln!();
-            eprintln!(
-                "Written {} stage file(s) to {}",
-                collection.len(),
-                out
-            );
-        }
-        OutputFormat::Combined => {
-            eprintln!();
-            eprintln!("Written combined output to {}/substrait_plans.json", out);
+    let mut app_ids: Vec<&String> = collection.keys().collect();
+    app_ids.sort();
+    for app_id in &app_ids {
+        let stages = &collection[*app_id];
+        let mut stage_ids: Vec<&String> = stages.keys().collect();
+        stage_ids.sort_by(|a, b| match (a.parse::<u64>(), b.parse::<u64>()) {
+            (Ok(na), Ok(nb)) => na.cmp(&nb),
+            _ => a.cmp(b),
+        });
+        eprintln!("  App {app_id}:");
+        for stage_id in &stage_ids {
+            let count = stages[*stage_id].len();
+            eprintln!("    Stage {:>6} : {} unique plan(s)", stage_id, count);
         }
     }
+
+    write_output(&collection, &cli.output_dir)?;
+
+    eprintln!();
+    eprintln!("Written to {}", cli.output_dir.display());
 
     Ok(())
 }

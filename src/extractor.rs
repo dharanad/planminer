@@ -1,5 +1,5 @@
 use crate::fs::ResolvedFile;
-use crate::models::{CombinedOutput, PlanRecord, StageCollection, StageOutput};
+use crate::models::{AppCollection, PlanRecord};
 use anyhow::{Context, Result};
 use futures::StreamExt;
 use hex::encode as hex_encode;
@@ -39,7 +39,7 @@ enum State {
 /// Returns the number of new unique plans added.
 pub async fn extract_from_file(
     file: &ResolvedFile,
-    collection: &mut StageCollection,
+    collection: &mut AppCollection,
     show_progress: bool,
 ) -> Result<usize> {
     let meta = file
@@ -119,6 +119,8 @@ pub async fn extract_from_file(
                     Ok(plan) => {
                         let hash = sha256_hex(trimmed);
                         let stage_entry = collection
+                            .entry(app_id.clone())
+                            .or_default()
                             .entry(stage_id.clone())
                             .or_default();
                         if !stage_entry.contains_key(&hash) {
@@ -155,8 +157,8 @@ pub async fn extract_from_file(
 }
 
 /// Extract plans from all resolved files, printing per-file status.
-pub async fn extract_all(files: &[ResolvedFile], show_progress: bool) -> Result<StageCollection> {
-    let mut collection: StageCollection = StageCollection::new();
+pub async fn extract_all(files: &[ResolvedFile], show_progress: bool) -> Result<AppCollection> {
+    let mut collection = AppCollection::new();
     let total = files.len();
 
     for (i, file) in files.iter().enumerate() {
@@ -173,60 +175,34 @@ pub async fn extract_all(files: &[ResolvedFile], show_progress: bool) -> Result<
     Ok(collection)
 }
 
-#[derive(Debug, Clone, clap::ValueEnum)]
-pub enum OutputFormat {
-    /// One JSON file per stage: stage_<id>.json
-    Split,
-    /// Single JSON file containing all stages
-    Combined,
-}
-
 /// Write extracted plans to disk.
-pub fn write_output(
-    collection: &StageCollection,
-    output_dir: &Path,
-    format: &OutputFormat,
-) -> Result<()> {
-    std::fs::create_dir_all(output_dir)
-        .with_context(|| format!("Cannot create output directory: {}", output_dir.display()))?;
+///
+/// Output layout:
+///   <output_dir>/<app_id>/stage_<stage_id>/plan_<N>.json
+///
+/// Each plan file contains the pretty-printed Substrait plan JSON.
+pub fn write_output(collection: &AppCollection, output_dir: &Path) -> Result<()> {
+    for (app_id, stages) in collection {
+        let mut stage_ids: Vec<&String> = stages.keys().collect();
+        stage_ids.sort_by(|a, b| match (a.parse::<u64>(), b.parse::<u64>()) {
+            (Ok(na), Ok(nb)) => na.cmp(&nb),
+            _ => a.cmp(b),
+        });
 
-    match format {
-        OutputFormat::Split => {
-            let mut stage_ids: Vec<&String> = collection.keys().collect();
-            // Sort numerically if possible, otherwise lexicographically.
-            stage_ids.sort_by(|a, b| {
-                match (a.parse::<u64>(), b.parse::<u64>()) {
-                    (Ok(na), Ok(nb)) => na.cmp(&nb),
-                    _ => a.cmp(b),
-                }
-            });
+        for stage_id in stage_ids {
+            let records = &stages[stage_id];
+            let stage_dir = output_dir.join(app_id).join(format!("stage_{stage_id}"));
+            std::fs::create_dir_all(&stage_dir).with_context(|| {
+                format!("Cannot create directory: {}", stage_dir.display())
+            })?;
 
-            for stage_id in stage_ids {
-                let records = &collection[stage_id];
-                let output = StageOutput::from_collection_entry(stage_id, records);
-                let file_path = output_dir.join(format!("stage_{stage_id}.json"));
-                let json = serde_json::to_string_pretty(&output)
-                    .context("Failed to serialize stage output")?;
+            for (i, record) in records.values().enumerate() {
+                let file_path = stage_dir.join(format!("plan_{}.json", i + 1));
+                let json = serde_json::to_string_pretty(&record.plan)
+                    .context("Failed to serialize plan")?;
                 std::fs::write(&file_path, json)
                     .with_context(|| format!("Cannot write {}", file_path.display()))?;
             }
-        }
-        OutputFormat::Combined => {
-            let stages = collection
-                .iter()
-                .map(|(id, records)| {
-                    (
-                        id.clone(),
-                        StageOutput::from_collection_entry(id, records),
-                    )
-                })
-                .collect();
-            let output = CombinedOutput { stages };
-            let file_path = output_dir.join("substrait_plans.json");
-            let json = serde_json::to_string_pretty(&output)
-                .context("Failed to serialize combined output")?;
-            std::fs::write(&file_path, json)
-                .with_context(|| format!("Cannot write {}", file_path.display()))?;
         }
     }
 
@@ -262,7 +238,7 @@ mod tests {
         log
     }
 
-    async fn extract_from_str(content: &str) -> StageCollection {
+    async fn extract_from_str(content: &str) -> AppCollection {
         let mut tmp = NamedTempFile::new().unwrap();
         tmp.write_all(content.as_bytes()).unwrap();
         tmp.flush().unwrap();
@@ -277,7 +253,7 @@ mod tests {
             display: abs.display().to_string(),
         };
 
-        let mut collection = StageCollection::new();
+        let mut collection = AppCollection::new();
         extract_from_file(&file, &mut collection, false)
             .await
             .unwrap();
@@ -290,7 +266,8 @@ mod tests {
         let log = make_log(&[("3", "4", "5", "local-123", json)]);
         let collection = extract_from_str(&log).await;
         assert_eq!(collection.len(), 1);
-        assert_eq!(collection["3"].len(), 1);
+        assert_eq!(collection["local-123"].len(), 1);
+        assert_eq!(collection["local-123"]["3"].len(), 1);
     }
 
     #[tokio::test]
@@ -303,8 +280,8 @@ mod tests {
             ("3", "6", "5", "local-123", json),
         ]);
         let collection = extract_from_str(&log).await;
-        assert_eq!(collection.len(), 1);
-        assert_eq!(collection["3"].len(), 1, "duplicate plans must be deduped");
+        assert_eq!(collection["local-123"].len(), 1);
+        assert_eq!(collection["local-123"]["3"].len(), 1, "duplicate plans must be deduped");
     }
 
     #[tokio::test]
@@ -317,9 +294,9 @@ mod tests {
             ("3", "8", "5", "local-123", json3), // duplicate of stage 3
         ]);
         let collection = extract_from_str(&log).await;
-        assert_eq!(collection.len(), 2, "should have two stages");
-        assert_eq!(collection["3"].len(), 1);
-        assert_eq!(collection["5"].len(), 1);
+        assert_eq!(collection["local-123"].len(), 2, "should have two stages");
+        assert_eq!(collection["local-123"]["3"].len(), 1);
+        assert_eq!(collection["local-123"]["5"].len(), 1);
     }
 
     #[tokio::test]
@@ -333,8 +310,8 @@ mod tests {
         ));
         log.push_str("I0407 23:26:44.000000 1234 YetAnother.cc:30] trailing noise\n");
         let collection = extract_from_str(&log).await;
-        assert_eq!(collection.len(), 1);
-        assert_eq!(collection["3"].len(), 1);
+        assert_eq!(collection["local-123"].len(), 1);
+        assert_eq!(collection["local-123"]["3"].len(), 1);
     }
 
     #[tokio::test]
@@ -342,9 +319,22 @@ mod tests {
         let json = r#"{"extensions":[{"extensionFunction":{"name":"count:req_i64"}}],"relations":[]}"#;
         let log = make_log(&[("3", "4", "5", "local-123", json)]);
         let collection = extract_from_str(&log).await;
-        let record = collection["3"].values().next().unwrap();
+        let record = collection["local-123"]["3"].values().next().unwrap();
         assert_eq!(record.stage_id, "3");
         assert_eq!(record.app_id, "local-123");
         assert!(record.plan.get("extensions").is_some());
+    }
+
+    #[tokio::test]
+    async fn test_multiple_apps() {
+        let json = r#"{"extensions":[],"relations":[]}"#;
+        let log = make_log(&[
+            ("3", "4", "5", "app-001", json),
+            ("3", "4", "5", "app-002", json),
+        ]);
+        let collection = extract_from_str(&log).await;
+        assert_eq!(collection.len(), 2, "should have two apps");
+        assert_eq!(collection["app-001"]["3"].len(), 1);
+        assert_eq!(collection["app-002"]["3"].len(), 1);
     }
 }
