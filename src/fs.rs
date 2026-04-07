@@ -92,9 +92,31 @@ async fn resolve_object_store(
     use futures::StreamExt;
     use object_store::ObjectMeta;
 
-    // List all objects under the prefix, then filter by glob pattern on the suffix.
-    // When there is no wildcard suffix (plain directory URL), list from prefix + "/"
-    // to avoid inadvertently matching sibling objects that share the same key prefix.
+    // When there is no wildcard, first try the path as a single file via HEAD.
+    // If found, return it directly. Only fall back to directory listing if it
+    // doesn't exist as a file (i.e. it's a directory-style prefix).
+    if glob_suffix.is_empty() {
+        let obj_path = OsPath::from(prefix.as_str());
+        match store.head(&obj_path).await {
+            Ok(_) => {
+                let display = format!("{}://{}/{}", url.scheme(), url.host_str().unwrap_or(""), prefix);
+                return Ok(vec![ResolvedFile {
+                    store,
+                    path: obj_path,
+                    display,
+                }]);
+            }
+            Err(object_store::Error::NotFound { .. }) => {
+                // Not a file — fall through to directory listing below.
+            }
+            Err(e) => {
+                return Err(e).context(format!("Error accessing {pattern}"));
+            }
+        }
+    }
+
+    // Wildcard or directory prefix: list objects and filter by glob pattern.
+    // List from prefix+"/" to avoid matching sibling keys with the same prefix string.
     let list_prefix = if glob_suffix.is_empty() {
         format!("{}/", prefix.trim_end_matches('/'))
     } else {
