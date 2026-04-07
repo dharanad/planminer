@@ -49,7 +49,20 @@ fn resolve_local(pattern: &str) -> Result<Vec<ResolvedFile>> {
     let mut files = Vec::new();
     let store = Arc::new(LocalFileSystem::new()) as Arc<dyn ObjectStore>;
 
-    for entry in glob::glob(pattern).with_context(|| format!("Invalid glob pattern: {pattern}"))? {
+    // If the pattern has no wildcard and points to a directory, recurse into it.
+    // The Rust glob crate requires an explicit file component after **: use "/**/*"
+    // so that files at any depth (including directly in the directory) are matched.
+    let expanded;
+    let effective_pattern = if !pattern.contains(['*', '?', '['])
+        && std::path::Path::new(pattern).is_dir()
+    {
+        expanded = format!("{}/**/*", pattern.trim_end_matches('/'));
+        &expanded
+    } else {
+        pattern
+    };
+
+    for entry in glob::glob(effective_pattern).with_context(|| format!("Invalid glob pattern: {pattern}"))? {
         let path: PathBuf = entry.with_context(|| "Error reading glob entry")?;
         if path.is_file() {
             let display = path.display().to_string();
@@ -80,8 +93,15 @@ async fn resolve_object_store(
     use object_store::ObjectMeta;
 
     // List all objects under the prefix, then filter by glob pattern on the suffix.
+    // When there is no wildcard suffix (plain directory URL), list from prefix + "/"
+    // to avoid inadvertently matching sibling objects that share the same key prefix.
+    let list_prefix = if glob_suffix.is_empty() {
+        format!("{}/", prefix.trim_end_matches('/'))
+    } else {
+        prefix.clone()
+    };
     let glob_pattern = build_glob_pattern(&prefix, &glob_suffix);
-    let mut list_stream = store.list(Some(&OsPath::from(prefix.as_str())));
+    let mut list_stream = store.list(Some(&OsPath::from(list_prefix.as_str())));
 
     let mut files = Vec::new();
     while let Some(meta) = list_stream.next().await {
@@ -136,8 +156,11 @@ fn split_at_wildcard(path: &str) -> (&str, &str) {
 
 fn build_glob_pattern(prefix: &str, suffix: &str) -> String {
     if suffix.is_empty() {
-        // No wildcard — treat as literal prefix (match anything under it).
-        format!("{prefix}**")
+        // No wildcard — treat as a directory prefix and match all objects under it.
+        // Use "{prefix}/**/*" to avoid matching sibling keys and to correctly match
+        // files at any depth (the Rust glob crate requires a trailing file component
+        // after ** to match actual files).
+        format!("{}/**/*", prefix.trim_end_matches('/'))
     } else {
         format!("{prefix}{suffix}")
     }
