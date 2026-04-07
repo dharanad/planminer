@@ -79,16 +79,32 @@ pub async fn extract_from_file(
         r.map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))
     });
     let stream_reader = StreamReader::new(byte_stream);
-    let buf_reader = tokio::io::BufReader::new(stream_reader);
-    let mut lines = buf_reader.lines();
+    let mut buf_reader = tokio::io::BufReader::new(stream_reader);
+    let mut raw_line: Vec<u8> = Vec::new();
 
     let mut state = State::Scanning;
     let mut bytes_read: u64 = 0;
     let mut new_plans: usize = 0;
     let re = plan_header_re();
 
-    while let Some(line) = lines.next_line().await? {
-        bytes_read += line.len() as u64 + 1; // +1 for newline
+    loop {
+        raw_line.clear();
+        let n = buf_reader.read_until(b'\n', &mut raw_line).await?;
+        if n == 0 {
+            break; // EOF
+        }
+        // Strip \r\n or \n
+        if raw_line.last() == Some(&b'\n') {
+            raw_line.pop();
+            if raw_line.last() == Some(&b'\r') {
+                raw_line.pop();
+            }
+        }
+        // Lossy decode: invalid UTF-8 bytes become U+FFFD, which won't match the
+        // plan header regex or parse as JSON, so binary preambles are safely ignored.
+        let line = String::from_utf8_lossy(&raw_line);
+
+        bytes_read += n as u64;
         if let Some(ref pb) = pb {
             pb.set_position(bytes_read.min(meta.size as u64));
         }
